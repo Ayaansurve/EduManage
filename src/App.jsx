@@ -14,6 +14,7 @@ import {
   Coffee, Sunrise, Brain, Lightbulb, Megaphone, Check
 } from 'lucide-react';
 import './App.css';
+import { checkOllamaStatus, generateStudentInsights, generateTeacherInsights } from './ollamaService';
 
 // =============================================
 // GAMIFICATION CONFIG
@@ -372,6 +373,14 @@ const App = () => {
   const [newGoal, setNewGoal] = useState('');
   const [showGoalInput, setShowGoalInput] = useState(false);
 
+  // AI INSIGHTS (OLLAMA)
+  const [ollamaAvailable, setOllamaAvailable] = useState(false);
+  const [aiTeacherInsights, setAiTeacherInsights] = useState(null);
+  const [aiStudentInsights, setAiStudentInsights] = useState({});
+  const [aiInsightsLoading, setAiInsightsLoading] = useState(false);
+  const [aiDetailInsights, setAiDetailInsights] = useState(null);
+  const [aiDetailLoading, setAiDetailLoading] = useState(false);
+
   const searchInputRef = useRef(null);
 
   // === PERSISTENCE ===
@@ -384,6 +393,11 @@ const App = () => {
     document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  // === CHECK OLLAMA STATUS ===
+  useEffect(() => {
+    checkOllamaStatus().then(setOllamaAvailable);
+  }, []);
+
   // === HELPERS ===
   const logActivity = useCallback((action, detail) => {
     setActivityLog(prev => [{ id: Date.now(), action, detail, timestamp: new Date().toLocaleString() }, ...prev].slice(0, 50));
@@ -393,6 +407,48 @@ const App = () => {
     setNotification({ message, type });
     setTimeout(() => setNotification(null), 3500);
   }, []);
+
+  // === AI INSIGHT GENERATORS ===
+  const handleGenerateStudentAI = async (student) => {
+    const key = student.id;
+    setAiInsightsLoading(true);
+    try {
+      const insights = await generateStudentInsights(student);
+      setAiStudentInsights(prev => ({ ...prev, [key]: insights }));
+      showNotif('AI insights generated!', 'success');
+    } catch (err) {
+      console.error('Ollama student insights error:', err);
+      showNotif('AI unavailable — showing rule-based insights', 'warning');
+    } finally {
+      setAiInsightsLoading(false);
+    }
+  };
+
+  const handleGenerateTeacherAI = async (activeStudents) => {
+    setAiInsightsLoading(true);
+    try {
+      const insights = await generateTeacherInsights(activeStudents);
+      setAiTeacherInsights(insights);
+      showNotif('AI class insights generated!', 'success');
+    } catch (err) {
+      console.error('Ollama teacher insights error:', err);
+      showNotif('AI unavailable — showing rule-based insights', 'warning');
+    } finally {
+      setAiInsightsLoading(false);
+    }
+  };
+
+  const handleGenerateDetailAI = async (student) => {
+    setAiDetailLoading(true);
+    try {
+      const insights = await generateStudentInsights(student);
+      setAiDetailInsights(insights);
+    } catch {
+      showNotif('AI unavailable for this student', 'warning');
+    } finally {
+      setAiDetailLoading(false);
+    }
+  };
 
   const getLevel = (xp) => {
     let lvl = LEVELS[0];
@@ -755,7 +811,8 @@ const App = () => {
     const myLevel = getLevel(me.xp || 0);
     const nextLevel = getNextLevel(me.xp || 0);
     const xpProgress = nextLevel ? ((me.xp || 0) - myLevel.xpRequired) / (nextLevel.xpRequired - myLevel.xpRequired) * 100 : 100;
-    const suggestions = generateStudentSuggestions(me);
+    const fallbackSuggestions = generateStudentSuggestions(me);
+    const suggestions = aiStudentInsights[me.id] || fallbackSuggestions;
     const peerMatches = findPeerMatches(me, students);
     const myBadges = BADGES.filter(b => (me.badges || []).includes(b.id));
     const availableChallenges = WEEKLY_CHALLENGES.slice(0, 3);
@@ -966,13 +1023,22 @@ const App = () => {
               <div className="suggestions-card">
                 <div className="card-header">
                   <div className="card-header-left"><Lightbulb size={20} /><h3>Smart Suggestions</h3></div>
+                  <div className="card-header-right">
+                    <span className={`ollama-status ${ollamaAvailable ? 'online' : 'offline'}`} title={ollamaAvailable ? 'Ollama connected' : 'Ollama offline'}></span>
+                    <button className="btn-ai-generate" onClick={() => handleGenerateStudentAI(me)} disabled={aiInsightsLoading || !ollamaAvailable}>
+                      {aiInsightsLoading ? <><span className="ai-spinner"></span> Generating...</> : <><Brain size={14} /> AI Insights</>}
+                    </button>
+                  </div>
                 </div>
+                {aiInsightsLoading && (
+                  <div className="ai-loading-bar"><div className="ai-loading-bar-inner"></div></div>
+                )}
                 <div className="suggestions-list">
                   {suggestions.map((s, i) => (
                     <div key={i} className={`suggestion-item ${s.type}`}>
                       <span className="suggestion-icon">{s.icon}</span>
                       <div className="suggestion-content">
-                        <strong>{s.title}</strong>
+                        <strong>{s.title}{s.isAI && <span className="ai-badge">AI</span>}</strong>
                         <p>{s.text}</p>
                         {s.action && <button className="btn-text suggestion-action">{s.action} →</button>}
                       </div>
@@ -1065,7 +1131,8 @@ const App = () => {
   // ============================================================
   if (userRole === 'teacher') {
     const activeStudents = students.filter(s => s.status !== 'Graduated');
-    const teacherSuggestions = generateTeacherSuggestions(activeStudents);
+    const fallbackTeacherSuggestions = generateTeacherSuggestions(activeStudents);
+    const teacherSuggestions = aiTeacherInsights || fallbackTeacherSuggestions;
 
     return (
       <div className="app-container" data-theme={darkMode ? 'dark' : 'light'}>
@@ -1271,16 +1338,33 @@ const App = () => {
           {teacherTab === 'suggestions' && (
             <div className="insights-section">
               <div className="insights-header">
-                <h2><Brain size={24} /> AI-Powered Insights</h2>
-                <p>Data-driven recommendations based on student performance patterns</p>
+                <div className="insights-header-top">
+                  <h2><Brain size={24} /> AI-Powered Insights</h2>
+                  <div className="insights-actions">
+                    <span className={`ollama-status ${ollamaAvailable ? 'online' : 'offline'}`} title={ollamaAvailable ? 'Ollama connected' : 'Ollama offline'}>
+                      {ollamaAvailable ? 'Ollama Online' : 'Ollama Offline'}
+                    </span>
+                    <button className="btn-ai-generate" onClick={() => handleGenerateTeacherAI(activeStudents)} disabled={aiInsightsLoading || !ollamaAvailable}>
+                      {aiInsightsLoading ? <><span className="ai-spinner"></span> Generating...</> : <><Brain size={14} /> Generate AI Insights</>}
+                    </button>
+                  </div>
+                </div>
+                <p>{aiTeacherInsights ? 'Real AI-generated recommendations from Ollama' : 'Data-driven recommendations based on student performance patterns'}</p>
               </div>
+
+              {aiInsightsLoading && (
+                <div className="ai-loading-bar"><div className="ai-loading-bar-inner"></div></div>
+              )}
 
               <div className="insights-grid">
                 {teacherSuggestions.map((s, i) => (
                   <div key={i} className={`insight-card ${s.type}`}>
                     <div className="insight-header">
                       <span className="insight-icon">{s.icon}</span>
-                      <span className={`insight-type ${s.type}`}>{s.type}</span>
+                      <div className="insight-type-row">
+                        <span className={`insight-type ${s.type}`}>{s.type}</span>
+                        {s.isAI && <span className="ai-badge">AI</span>}
+                      </div>
                     </div>
                     <h4>{s.title}</h4>
                     <p>{s.text}</p>
@@ -1384,11 +1468,16 @@ const App = () => {
                   </div>
                 )}
                 <div className="detail-suggestions">
-                  <h4><Lightbulb size={16} /> Suggestions for this student</h4>
-                  {generateStudentSuggestions(detailStudent).map((s, i) => (
+                  <div className="detail-suggestions-header">
+                    <h4><Lightbulb size={16} /> Suggestions for this student</h4>
+                    <button className="btn-ai-generate btn-sm" onClick={() => handleGenerateDetailAI(detailStudent)} disabled={aiDetailLoading || !ollamaAvailable}>
+                      {aiDetailLoading ? <><span className="ai-spinner"></span></> : <><Brain size={12} /> AI</>}
+                    </button>
+                  </div>
+                  {(aiDetailInsights || generateStudentSuggestions(detailStudent)).map((s, i) => (
                     <div key={i} className={`suggestion-item ${s.type} compact`}>
                       <span>{s.icon}</span>
-                      <div><strong>{s.title}</strong><p>{s.text}</p></div>
+                      <div><strong>{s.title}{s.isAI && <span className="ai-badge">AI</span>}</strong><p>{s.text}</p></div>
                     </div>
                   ))}
                 </div>
@@ -1572,7 +1661,7 @@ const App = () => {
                   <div key={c} className="grade-item"><span className="grade-course">{c}</span><div className="grade-bar-wrapper"><div className="grade-bar animated" style={{ width: `${g}%`, background: g >= 90 ? 'var(--color-success)' : g >= 75 ? 'var(--color-primary)' : g >= 60 ? 'var(--color-warning)' : 'var(--color-danger)' }}></div></div><span className="grade-score">{g}%</span></div>
                 ))}</div>
               )}
-              <div className="detail-suggestions"><h4><Lightbulb size={16} /> Recommendations</h4>{generateStudentSuggestions(detailStudent).map((s, i) => (<div key={i} className={`suggestion-item ${s.type} compact`}><span>{s.icon}</span><div><strong>{s.title}</strong><p>{s.text}</p></div></div>))}</div>
+              <div className="detail-suggestions"><div className="detail-suggestions-header"><h4><Lightbulb size={16} /> Recommendations</h4><button className="btn-ai-generate btn-sm" onClick={() => handleGenerateDetailAI(detailStudent)} disabled={aiDetailLoading || !ollamaAvailable}>{aiDetailLoading ? <><span className="ai-spinner"></span></> : <><Brain size={12} /> AI</>}</button></div>{(aiDetailInsights || generateStudentSuggestions(detailStudent)).map((s, i) => (<div key={i} className={`suggestion-item ${s.type} compact`}><span>{s.icon}</span><div><strong>{s.title}{s.isAI && <span className="ai-badge">AI</span>}</strong><p>{s.text}</p></div></div>))}</div>
             </div>
           </div>
         </div>
@@ -1583,16 +1672,18 @@ const App = () => {
           <div className="modal leaderboard-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header"><h2><Trophy size={20} /> Leaderboard</h2><button className="btn-icon" onClick={() => setShowLeaderboard(false)}><X size={20} /></button></div>
             <div className="leaderboard-full">
-              {leaderboard.map((s, i) => { const lvl = getLevel(s.xp || 0); return (
-                <div key={s.id} className={`leaderboard-item ${i < 3 ? 'podium' : ''}`}>
-                  <span className="leaderboard-rank">{i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `#${i + 1}`}</span>
-                  <div className="leaderboard-avatar" style={{ background: lvl.color }}>{s.name.split(' ').map(n => n[0]).join('')}</div>
-                  <div className="leaderboard-info"><strong>{s.name}</strong><span>Lvl {lvl.level} · {lvl.title}</span></div>
-                  <div className="leaderboard-badges">{(s.badges || []).slice(0, 3).map(bid => { const b = BADGES.find(x => x.id === bid); return b ? <span key={bid} title={b.name}>{b.icon}</span> : null; })}</div>
-                  <div className="leaderboard-xp"><Zap size={14} />{s.xp || 0}</div>
-                  {s.streak > 0 && <div className="leaderboard-streak"><Flame size={14} />{s.streak}d</div>}
-                </div>
-              ); })}
+              {leaderboard.map((s, i) => {
+                const lvl = getLevel(s.xp || 0); return (
+                  <div key={s.id} className={`leaderboard-item ${i < 3 ? 'podium' : ''}`}>
+                    <span className="leaderboard-rank">{i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `#${i + 1}`}</span>
+                    <div className="leaderboard-avatar" style={{ background: lvl.color }}>{s.name.split(' ').map(n => n[0]).join('')}</div>
+                    <div className="leaderboard-info"><strong>{s.name}</strong><span>Lvl {lvl.level} · {lvl.title}</span></div>
+                    <div className="leaderboard-badges">{(s.badges || []).slice(0, 3).map(bid => { const b = BADGES.find(x => x.id === bid); return b ? <span key={bid} title={b.name}>{b.icon}</span> : null; })}</div>
+                    <div className="leaderboard-xp"><Zap size={14} />{s.xp || 0}</div>
+                    {s.streak > 0 && <div className="leaderboard-streak"><Flame size={14} />{s.streak}d</div>}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
